@@ -1,0 +1,365 @@
+(define-constant contract-owner tx-sender)
+(define-constant err-owner-only (err u100))
+(define-constant err-not-found (err u101))
+(define-constant err-unauthorized (err u102))
+(define-constant err-invalid-amount (err u103))
+(define-constant err-bidding-closed (err u104))
+(define-constant err-bidding-open (err u105))
+(define-constant err-already-bid (err u106))
+(define-constant err-insufficient-funds (err u107))
+(define-constant weight-price u40)
+(define-constant weight-reputation u35)
+(define-constant weight-proposal u25)
+(define-constant max-score u100)
+
+(define-data-var project-counter uint u0)
+(define-data-var bid-counter uint u0)
+
+(define-map projects
+  { project-id: uint }
+  {
+    title: (string-ascii 100),
+    description: (string-ascii 500),
+    budget: uint,
+    deadline: uint,
+    creator: principal,
+    status: (string-ascii 20),
+    winning-bid: (optional uint),
+    created-at: uint
+  }
+)
+
+(define-map bids
+  { bid-id: uint }
+  {
+    project-id: uint,
+    bidder: principal,
+    amount: uint,
+    proposal: (string-ascii 300),
+    submitted-at: uint,
+    status: (string-ascii 20)
+  }
+)
+
+(define-map project-bids
+  { project-id: uint, bidder: principal }
+  { bid-id: uint }
+)
+
+(define-map user-deposits
+  { user: principal }
+  { amount: uint }
+)
+
+(define-public (create-project (title (string-ascii 100)) (description (string-ascii 500)) (budget uint) (deadline uint))
+  (let
+    (
+      (project-id (+ (var-get project-counter) u1))
+    )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (> budget u0) err-invalid-amount)
+    (asserts! (> deadline stacks-block-height) err-invalid-amount)
+    
+    (map-set projects
+      { project-id: project-id }
+      {
+        title: title,
+        description: description,
+        budget: budget,
+        deadline: deadline,
+        creator: tx-sender,
+        status: "open",
+        winning-bid: none,
+        created-at: stacks-block-height
+      }
+    )
+    
+    (var-set project-counter project-id)
+    (ok project-id)
+  )
+)
+
+(define-public (deposit-funds (amount uint))
+  (let
+    (
+      (current-deposit (default-to u0 (get amount (map-get? user-deposits { user: tx-sender }))))
+    )
+    (asserts! (> amount u0) err-invalid-amount)
+    
+    (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+    
+    (map-set user-deposits
+      { user: tx-sender }
+      { amount: (+ current-deposit amount) }
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (submit-bid (project-id uint) (amount uint) (proposal (string-ascii 300)))
+  (let
+    (
+      (project (unwrap! (map-get? projects { project-id: project-id }) err-not-found))
+      (bid-id (+ (var-get bid-counter) u1))
+      (user-deposit (default-to u0 (get amount (map-get? user-deposits { user: tx-sender }))))
+      (required-deposit (/ amount u10))
+    )
+    (asserts! (is-eq (get status project) "open") err-bidding-closed)
+    (asserts! (< stacks-block-height (get deadline project)) err-bidding-closed)
+    (asserts! (> amount u0) err-invalid-amount)
+    (asserts! (is-none (map-get? project-bids { project-id: project-id, bidder: tx-sender })) err-already-bid)
+    (asserts! (>= user-deposit required-deposit) err-insufficient-funds)
+    
+    (map-set bids
+      { bid-id: bid-id }
+      {
+        project-id: project-id,
+        bidder: tx-sender,
+        amount: amount,
+        proposal: proposal,
+        submitted-at: stacks-block-height,
+        status: "pending"
+      }
+    )
+    
+    (map-set project-bids
+      { project-id: project-id, bidder: tx-sender }
+      { bid-id: bid-id }
+    )
+    
+    (map-set user-deposits
+      { user: tx-sender }
+      { amount: (- user-deposit required-deposit) }
+    )
+    
+    (var-set bid-counter bid-id)
+    (ok bid-id)
+  )
+)
+
+(define-public (select-winning-bid (project-id uint) (bid-id uint))
+  (let
+    (
+      (project (unwrap! (map-get? projects { project-id: project-id }) err-not-found))
+      (bid (unwrap! (map-get? bids { bid-id: bid-id }) err-not-found))
+    )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (is-eq (get status project) "open") err-bidding-closed)
+    (asserts! (is-eq (get project-id bid) project-id) err-not-found)
+    
+    (map-set projects
+      { project-id: project-id }
+      (merge project {
+        status: "awarded",
+        winning-bid: (some bid-id)
+      })
+    )
+    
+    (map-set bids
+      { bid-id: bid-id }
+      (merge bid { status: "won" })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (close-project (project-id uint))
+  (let
+    (
+      (project (unwrap! (map-get? projects { project-id: project-id }) err-not-found))
+    )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (is-eq (get status project) "open") err-bidding-closed)
+    
+    (map-set projects
+      { project-id: project-id }
+      (merge project { status: "closed" })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (withdraw-funds (amount uint))
+  (let
+    (
+      (user-deposit (default-to u0 (get amount (map-get? user-deposits { user: tx-sender }))))
+    )
+    (asserts! (> amount u0) err-invalid-amount)
+    (asserts! (>= user-deposit amount) err-insufficient-funds)
+    
+    (try! (as-contract (stx-transfer? amount tx-sender tx-sender)))
+    
+    (map-set user-deposits
+      { user: tx-sender }
+      { amount: (- user-deposit amount) }
+    )
+    
+    (ok true)
+  )
+)
+
+(define-read-only (get-project (project-id uint))
+  (map-get? projects { project-id: project-id })
+)
+
+(define-read-only (get-bid (bid-id uint))
+  (map-get? bids { bid-id: bid-id })
+)
+
+(define-read-only (get-user-bid (project-id uint) (bidder principal))
+  (match (map-get? project-bids { project-id: project-id, bidder: bidder })
+    entry (map-get? bids { bid-id: (get bid-id entry) })
+    none
+  )
+)
+
+(define-read-only (get-user-deposit (user principal))
+  (default-to u0 (get amount (map-get? user-deposits { user: user })))
+)
+
+(define-read-only (get-project-count)
+  (var-get project-counter)
+)
+
+(define-read-only (get-bid-count)
+  (var-get bid-counter)
+)
+
+(define-read-only (get-contract-balance)
+  (stx-get-balance (as-contract tx-sender))
+)
+
+(define-map bidder-reputation
+  { bidder: principal }
+  { 
+    total-projects: uint,
+    successful-projects: uint,
+    reputation-score: uint
+  }
+)
+
+(define-map bid-evaluations
+  { bid-id: uint }
+  {
+    price-score: uint,
+    reputation-score: uint,
+    proposal-score: uint,
+    composite-score: uint,
+    rank: uint
+  }
+)
+
+
+(define-private (calculate-price-score (bid-amount uint) (project-budget uint))
+  (let
+    (
+      (price-ratio (/ (* bid-amount u100) project-budget))
+    )
+    (if (<= price-ratio u70)
+      max-score
+      (if (<= price-ratio u85)
+        u75
+        (if (<= price-ratio u100)
+          u50
+          u25
+        )
+      )
+    )
+  )
+)
+
+(define-private (get-reputation-score (bidder principal))
+  (let
+    (
+      (reputation (map-get? bidder-reputation { bidder: bidder }))
+    )
+    (match reputation
+      rep-data (get reputation-score rep-data)
+      u50
+    )
+  )
+)
+
+(define-private (calculate-proposal-score (proposal (string-ascii 300)))
+  (let
+    (
+      (proposal-length (len proposal))
+    )
+    (if (>= proposal-length u200)
+      u90
+      (if (>= proposal-length u100)
+        u70
+        (if (>= proposal-length u50)
+          u50
+          u30
+        )
+      )
+    )
+  )
+)
+
+(define-public (evaluate-bid (bid-id uint))
+  (let
+    (
+      (bid (unwrap! (map-get? bids { bid-id: bid-id }) err-not-found))
+      (project (unwrap! (map-get? projects { project-id: (get project-id bid) }) err-not-found))
+      (price-score (calculate-price-score (get amount bid) (get budget project)))
+      (reputation-score (get-reputation-score (get bidder bid)))
+      (proposal-score (calculate-proposal-score (get proposal bid)))
+      (composite-score (/ (+ (* price-score weight-price) 
+                            (* reputation-score weight-reputation) 
+                            (* proposal-score weight-proposal)) u100))
+    )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    
+    (map-set bid-evaluations
+      { bid-id: bid-id }
+      {
+        price-score: price-score,
+        reputation-score: reputation-score,
+        proposal-score: proposal-score,
+        composite-score: composite-score,
+        rank: u0
+      }
+    )
+    
+    (ok composite-score)
+  )
+)
+
+(define-public (update-bidder-reputation (bidder principal) (project-successful bool))
+  (let
+    (
+      (current-rep (default-to { total-projects: u0, successful-projects: u0, reputation-score: u50 }
+                               (map-get? bidder-reputation { bidder: bidder })))
+      (new-total (+ (get total-projects current-rep) u1))
+      (new-successful (if project-successful 
+                        (+ (get successful-projects current-rep) u1)
+                        (get successful-projects current-rep)))
+      (new-score (if (> new-total u0) (/ (* new-successful u100) new-total) u50))
+    )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    
+    (map-set bidder-reputation
+      { bidder: bidder }
+      {
+        total-projects: new-total,
+        successful-projects: new-successful,
+        reputation-score: new-score
+      }
+    )
+    
+    (ok new-score)
+  )
+)
+
+(define-read-only (get-bid-evaluation (bid-id uint))
+  (map-get? bid-evaluations { bid-id: bid-id })
+)
+
+(define-read-only (get-bidder-reputation-info (bidder principal))
+  (map-get? bidder-reputation { bidder: bidder })
+)
