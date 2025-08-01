@@ -363,3 +363,70 @@
 (define-read-only (get-bidder-reputation-info (bidder principal))
   (map-get? bidder-reputation { bidder: bidder })
 )
+
+(define-data-var activity-counter uint u0)
+
+(define-map project-activities
+  { activity-id: uint }
+  {
+    project-id: uint,
+    activity-type: (string-ascii 20),
+    actor: principal,
+    timestamp: uint,
+    details: (string-ascii 100)
+  }
+)
+
+(define-map project-activity-count
+  { project-id: uint }
+  { count: uint }
+)
+
+(define-private (log-activity (project-id uint) (activity-type (string-ascii 20)) (details (string-ascii 100)))
+  (let
+    (
+      (activity-id (+ (var-get activity-counter) u1))
+      (current-count (default-to u0 (get count (map-get? project-activity-count { project-id: project-id }))))
+    )
+    (map-set project-activities
+      { activity-id: activity-id }
+      {
+        project-id: project-id,
+        activity-type: activity-type,
+        actor: tx-sender,
+        timestamp: stacks-block-height,
+        details: details
+      }
+    )
+    
+    (map-set project-activity-count
+      { project-id: project-id }
+      { count: (+ current-count u1) }
+    )
+    
+    (var-set activity-counter activity-id)
+    activity-id
+  )
+)
+
+(define-read-only (get-project-activity (activity-id uint))
+  (map-get? project-activities { activity-id: activity-id })
+)
+
+(define-read-only (get-project-activity-count (project-id uint))
+  (default-to u0 (get count (map-get? project-activity-count { project-id: project-id })))
+)
+
+(define-read-only (get-recent-activities (project-id uint) (limit uint))
+  (let
+    (
+      (total-activities (get-project-activity-count project-id))
+      (start-id (if (> total-activities limit) (- total-activities limit) u1))
+    )
+    {
+      total: total-activities,
+      start: start-id,
+      limit: limit
+    }
+  )
+)
