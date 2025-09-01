@@ -430,3 +430,133 @@
     }
   )
 )
+
+(define-constant err-milestone-not-found (err u108))
+(define-constant err-milestone-completed (err u109))
+(define-constant err-invalid-milestone (err u110))
+
+(define-data-var milestone-counter uint u0)
+
+(define-map project-milestones
+  { project-id: uint, milestone-id: uint }
+  {
+    description: (string-ascii 200),
+    payment-percent: uint,
+    status: (string-ascii 20),
+    completed-at: (optional uint),
+    approved-by: (optional principal)
+  }
+)
+
+(define-map project-milestone-count
+  { project-id: uint }
+  { total: uint, completed: uint }
+)
+
+(define-map project-escrow
+  { project-id: uint }
+  { total-amount: uint, released-amount: uint }
+)
+
+(define-public (setup-project-milestones (project-id uint) (description-1 (string-ascii 200)) (percent-1 uint) (description-2 (optional (string-ascii 200))) (percent-2 (optional uint)))
+  (let
+    (
+      (project (unwrap! (map-get? projects { project-id: project-id }) err-not-found))
+      (winning-bid-id (unwrap! (get winning-bid project) err-not-found))
+      (winning-bid (unwrap! (map-get? bids { bid-id: winning-bid-id }) err-not-found))
+    )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (is-eq (get status project) "awarded") err-invalid-milestone)
+    
+    (map-set project-escrow
+      { project-id: project-id }
+      { total-amount: (get amount winning-bid), released-amount: u0 }
+    )
+    
+    (map-set project-milestones
+      { project-id: project-id, milestone-id: u1 }
+      {
+        description: description-1,
+        payment-percent: percent-1,
+        status: "pending",
+        completed-at: none,
+        approved-by: none
+      }
+    )
+    
+    (match description-2
+      desc-2 (match percent-2
+               perc-2 (map-set project-milestones
+                        { project-id: project-id, milestone-id: u2 }
+                        {
+                          description: desc-2,
+                          payment-percent: perc-2,
+                          status: "pending",
+                          completed-at: none,
+                          approved-by: none
+                        })
+               false)
+      false)
+    
+    (ok true)
+  )
+)
+
+
+
+(define-public (complete-milestone (project-id uint) (milestone-id uint))
+  (let
+    (
+      (milestone (unwrap! (map-get? project-milestones { project-id: project-id, milestone-id: milestone-id }) err-milestone-not-found))
+      (project (unwrap! (map-get? projects { project-id: project-id }) err-not-found))
+      (winning-bid-id (unwrap! (get winning-bid project) err-not-found))
+      (winning-bid (unwrap! (map-get? bids { bid-id: winning-bid-id }) err-not-found))
+    )
+    (asserts! (is-eq tx-sender (get bidder winning-bid)) err-unauthorized)
+    (asserts! (is-eq (get status milestone) "pending") err-milestone-completed)
+    
+    (map-set project-milestones
+      { project-id: project-id, milestone-id: milestone-id }
+      (merge milestone { status: "completed", completed-at: (some stacks-block-height) })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (approve-milestone (project-id uint) (milestone-id uint))
+  (let
+    (
+      (milestone (unwrap! (map-get? project-milestones { project-id: project-id, milestone-id: milestone-id }) err-milestone-not-found))
+      (project (unwrap! (map-get? projects { project-id: project-id }) err-not-found))
+      (escrow (unwrap! (map-get? project-escrow { project-id: project-id }) err-not-found))
+      (payment-amount (/ (* (get total-amount escrow) (get payment-percent milestone)) u100))
+      (winning-bid-id (unwrap! (get winning-bid project) err-not-found))
+      (winning-bid (unwrap! (map-get? bids { bid-id: winning-bid-id }) err-not-found))
+    )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (is-eq (get status milestone) "completed") err-invalid-milestone)
+    
+    (try! (as-contract (stx-transfer? payment-amount tx-sender (get bidder winning-bid))))
+    
+    (map-set project-milestones
+      { project-id: project-id, milestone-id: milestone-id }
+      (merge milestone { status: "approved", approved-by: (some tx-sender) })
+    )
+    
+    (map-set project-escrow
+      { project-id: project-id }
+      { total-amount: (get total-amount escrow), released-amount: (+ (get released-amount escrow) payment-amount) }
+    )
+    
+    (ok payment-amount)
+  )
+)
+
+(define-read-only (get-project-milestone (project-id uint) (milestone-id uint))
+  (map-get? project-milestones { project-id: project-id, milestone-id: milestone-id })
+)
+
+(define-read-only (get-project-escrow-status (project-id uint))
+  (map-get? project-escrow { project-id: project-id })
+)
