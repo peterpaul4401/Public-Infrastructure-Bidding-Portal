@@ -12,6 +12,10 @@
 (define-constant weight-proposal u25)
 (define-constant max-score u100)
 
+(define-constant err-slash-not-eligible (err u111))
+(define-constant err-already-slashed (err u112))
+(define-constant err-no-slash-config (err u113))
+
 (define-data-var project-counter uint u0)
 (define-data-var bid-counter uint u0)
 
@@ -559,4 +563,95 @@
 
 (define-read-only (get-project-escrow-status (project-id uint))
   (map-get? project-escrow { project-id: project-id })
+)
+
+
+(define-map bid-slash-config
+  { project-id: uint }
+  {
+    grace-blocks: uint,
+    penalty-percent: uint,
+    slash-enabled: bool
+  }
+)
+
+(define-map slashed-deposits
+  { project-id: uint }
+  {
+    slashed-bidder: principal,
+    slashed-amount: uint,
+    slashed-at: uint,
+    reason: (string-ascii 50)
+  }
+)
+
+(define-public (enable-bid-slashing (project-id uint) (grace-blocks uint) (penalty-percent uint))
+  (let
+    (
+      (project (unwrap! (map-get? projects { project-id: project-id }) err-not-found))
+    )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (is-eq (get status project) "awarded") err-invalid-milestone)
+    (asserts! (<= penalty-percent u100) err-invalid-amount)
+    
+    (map-set bid-slash-config
+      { project-id: project-id }
+      {
+        grace-blocks: grace-blocks,
+        penalty-percent: penalty-percent,
+        slash-enabled: true
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (slash-and-reopen (project-id uint))
+  (let
+    (
+      (project (unwrap! (map-get? projects { project-id: project-id }) err-not-found))
+      (slash-config (unwrap! (map-get? bid-slash-config { project-id: project-id }) err-no-slash-config))
+      (winning-bid-id (unwrap! (get winning-bid project) err-not-found))
+      (winning-bid (unwrap! (map-get? bids { bid-id: winning-bid-id }) err-not-found))
+      (first-milestone (map-get? project-milestones { project-id: project-id, milestone-id: u1 }))
+      (escrow (unwrap! (map-get? project-escrow { project-id: project-id }) err-not-found))
+      (slash-amount (/ (* (get total-amount escrow) (get penalty-percent slash-config)) u100))
+      (blocks-since-award (- stacks-block-height (unwrap! (get submitted-at (some winning-bid)) err-not-found)))
+    )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (get slash-enabled slash-config) err-slash-not-eligible)
+    (asserts! (is-none (map-get? slashed-deposits { project-id: project-id })) err-already-slashed)
+    (asserts! (> blocks-since-award (get grace-blocks slash-config)) err-slash-not-eligible)
+    (asserts! (match first-milestone
+                m (not (is-eq (get status m) "approved"))
+                true)
+              err-slash-not-eligible)
+    
+    (try! (as-contract (stx-transfer? slash-amount tx-sender contract-owner)))
+    
+    (map-set slashed-deposits
+      { project-id: project-id }
+      {
+        slashed-bidder: (get bidder winning-bid),
+        slashed-amount: slash-amount,
+        slashed-at: stacks-block-height,
+        reason: "failed-to-commence"
+      }
+    )
+    
+    (map-set projects
+      { project-id: project-id }
+      (merge project { status: "open", winning-bid: none })
+    )
+    
+    (ok slash-amount)
+  )
+)
+
+(define-read-only (get-slash-config (project-id uint))
+  (map-get? bid-slash-config { project-id: project-id })
+)
+
+(define-read-only (get-slashed-deposit-info (project-id uint))
+  (map-get? slashed-deposits { project-id: project-id })
 )
