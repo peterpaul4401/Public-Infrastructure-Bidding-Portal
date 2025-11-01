@@ -16,6 +16,14 @@
 (define-constant err-already-slashed (err u112))
 (define-constant err-no-slash-config (err u113))
 
+(define-constant err-not-approver (err u114))
+(define-constant err-already-approved (err u115))
+(define-constant err-threshold-not-met (err u116))
+(define-constant err-action-not-found (err u117))
+
+(define-data-var approval-threshold uint u2)
+(define-data-var action-counter uint u0)
+
 (define-data-var project-counter uint u0)
 (define-data-var bid-counter uint u0)
 
@@ -654,4 +662,141 @@
 
 (define-read-only (get-slashed-deposit-info (project-id uint))
   (map-get? slashed-deposits { project-id: project-id })
+)
+
+(define-map authorized-approvers
+  { approver: principal }
+  { is-active: bool, added-at: uint }
+)
+
+(define-map pending-actions
+  { action-id: uint }
+  {
+    action-type: (string-ascii 30),
+    target-id: uint,
+    proposer: principal,
+    approval-count: uint,
+    executed: bool,
+    created-at: uint,
+    aux-data: uint
+  }
+)
+
+(define-map action-approvals
+  { action-id: uint, approver: principal }
+  { approved-at: uint }
+)
+
+(define-public (add-approver (new-approver principal))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (map-set authorized-approvers
+      { approver: new-approver }
+      { is-active: true, added-at: stacks-block-height }
+    )
+    (ok true)
+  )
+)
+
+(define-public (set-approval-threshold (new-threshold uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (var-set approval-threshold new-threshold)
+    (ok new-threshold)
+  )
+)
+
+(define-public (propose-action (action-type (string-ascii 30)) (target-id uint) (aux-data uint))
+  (let
+    (
+      (action-id (+ (var-get action-counter) u1))
+      (approver-info (map-get? authorized-approvers { approver: tx-sender }))
+    )
+    (asserts! (is-some approver-info) err-not-approver)
+    (asserts! (get is-active (unwrap! approver-info err-not-approver)) err-not-approver)
+    
+    (map-set pending-actions
+      { action-id: action-id }
+      {
+        action-type: action-type,
+        target-id: target-id,
+        proposer: tx-sender,
+        approval-count: u1,
+        executed: false,
+        created-at: stacks-block-height,
+        aux-data: aux-data
+      }
+    )
+    
+    (map-set action-approvals
+      { action-id: action-id, approver: tx-sender }
+      { approved-at: stacks-block-height }
+    )
+    
+    (var-set action-counter action-id)
+    (ok action-id)
+  )
+)
+
+(define-public (approve-action (action-id uint))
+  (let
+    (
+      (action (unwrap! (map-get? pending-actions { action-id: action-id }) err-action-not-found))
+      (approver-info (map-get? authorized-approvers { approver: tx-sender }))
+      (existing-approval (map-get? action-approvals { action-id: action-id, approver: tx-sender }))
+    )
+    (asserts! (is-some approver-info) err-not-approver)
+    (asserts! (get is-active (unwrap! approver-info err-not-approver)) err-not-approver)
+    (asserts! (not (get executed action)) err-invalid-milestone)
+    (asserts! (is-none existing-approval) err-already-approved)
+    
+    (map-set action-approvals
+      { action-id: action-id, approver: tx-sender }
+      { approved-at: stacks-block-height }
+    )
+    
+    (map-set pending-actions
+      { action-id: action-id }
+      (merge action { approval-count: (+ (get approval-count action) u1) })
+    )
+    
+    (ok (+ (get approval-count action) u1))
+  )
+)
+
+(define-public (execute-multisig-bid-selection (action-id uint))
+  (let
+    (
+      (action (unwrap! (map-get? pending-actions { action-id: action-id }) err-action-not-found))
+      (threshold (var-get approval-threshold))
+    )
+    (asserts! (>= (get approval-count action) threshold) err-threshold-not-met)
+    (asserts! (not (get executed action)) err-invalid-milestone)
+    (asserts! (is-eq (get action-type action) "select-bid") err-invalid-milestone)
+    
+    (try! (select-winning-bid (get target-id action) (get aux-data action)))
+    
+    (map-set pending-actions
+      { action-id: action-id }
+      (merge action { executed: true })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-read-only (get-approver-status (approver principal))
+  (map-get? authorized-approvers { approver: approver })
+)
+
+(define-read-only (get-pending-action (action-id uint))
+  (map-get? pending-actions { action-id: action-id })
+)
+
+(define-read-only (has-approved (action-id uint) (approver principal))
+  (is-some (map-get? action-approvals { action-id: action-id, approver: approver }))
+)
+
+(define-read-only (get-current-threshold)
+  (var-get approval-threshold)
 )
